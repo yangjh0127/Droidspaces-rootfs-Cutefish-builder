@@ -1,0 +1,902 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 09691ed..a65fa8f 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -960,6 +960,9 @@ target_link_libraries(cutefish-compositor
+             cutefish-keyboard-settings cutefish-accelerators)
+ 
+ pkg_check_modules(WaylandCaptureClient REQUIRED IMPORTED_TARGET wayland-client)
++pkg_check_modules(WaylandEgl REQUIRED IMPORTED_TARGET wayland-egl)
++target_sources(cutefish-compositor PRIVATE src/backend/nested/nested_backend.cpp)
++target_link_libraries(cutefish-compositor PRIVATE PkgConfig::WaylandCaptureClient PkgConfig::WaylandEgl)
+ add_executable(cutefish-screenshot src/tools/screenshot.cpp)
+ target_link_libraries(cutefish-screenshot PRIVATE PkgConfig::WaylandCaptureClient Cutefish::ToolkitBase)
+ 
+diff --git a/src/backend/nested/nested_backend.cpp b/src/backend/nested/nested_backend.cpp
+new file mode 100644
+index 0000000..bf7db3f
+--- /dev/null
++++ b/src/backend/nested/nested_backend.cpp
+@@ -0,0 +1,444 @@
++// SPDX-License-Identifier: BSD-3-Clause
++#include "backend/nested/nested_backend.h"
++
++#include <algorithm>
++#include <cerrno>
++#include <chrono>
++#include <cstring>
++#include <set>
++#include <sys/epoll.h>
++#include <unistd.h>
++#include <wayland-client.h>
++#include <wayland-egl.h>
++#include "xdg-shell-client-protocol.h"
++
++#include "base/event_loop.h"
++#include "compositor/compositor.h"
++#include "compositor/output.h"
++#include "core/logging.h"
++#include "core/main_loop.h"
++#include "input/input_manager.h"
++#include "input/seat.h"
++#include "render/egl_renderer.h"
++#include "scene/scene.h"
++
++namespace cutefish::backend {
++
++namespace {
++using Clock = std::chrono::steady_clock;
++uint64_t nowNs()
++{
++    return std::chrono::duration_cast<std::chrono::nanoseconds>(
++            Clock::now().time_since_epoch()).count();
++}
++}
++
++struct NestedBackend::Host {
++    NestedBackend &owner;
++    compositor::Compositor &inner;
++    compositor::Output &output;
++    input::InputManager &input;
++    scene::Scene &scene;
++
++    wl_display *display = nullptr;
++    wl_registry *registry = nullptr;
++    wl_compositor *compositor = nullptr;
++    xdg_wm_base *shell = nullptr;
++    wl_surface *surface = nullptr;
++    xdg_surface *role = nullptr;
++    xdg_toplevel *window = nullptr;
++    wl_egl_window *native = nullptr;
++    wl_callback *frame = nullptr;
++    wl_seat *seat = nullptr;
++    wl_keyboard *keyboard = nullptr;
++    wl_pointer *pointer = nullptr;
++    wl_touch *touch = nullptr;
++    uint32_t seatId = 0;
++    std::set<uint32_t> keys;
++    std::set<uint32_t> buttons;
++    std::unique_ptr<render::EglRenderer> renderer;
++    std::unique_ptr<render::EglRenderTarget> target;
++    base::Size pendingSize;
++    uint64_t generation = 0;
++    int watch = 0;
++    int hook = 0;
++    bool configured = false;
++    bool dirty = true;
++    bool secureFrame = false;
++    bool stopped = false;
++
++    static Host &self(void *data) { return *static_cast<Host *>(data); }
++
++    void releaseKeys()
++    {
++        for (auto key : keys)
++            input.onKey(Clock::now(), key, false);
++        keys.clear();
++    }
++
++    void releaseButtons()
++    {
++        for (auto button : buttons)
++            input.onPointerButton(Clock::now(), button, false);
++        buttons.clear();
++    }
++
++    base::PointF normalized(wl_fixed_t x, wl_fixed_t y)
++    {
++        return {wl_fixed_to_double(x) / output.pixelSize.width(),
++                wl_fixed_to_double(y) / output.pixelSize.height()};
++    }
++
++    void move(wl_fixed_t x, wl_fixed_t y)
++    {
++        input.onPointerMotionAbsolute(Clock::now(), {wl_fixed_to_double(x), wl_fixed_to_double(y)});
++    }
++
++    void capabilities(uint32_t mask)
++    {
++        // Bind version 5 at most. Every event through that version has a handler.
++        static const wl_pointer_listener pointers = {
++            .enter = [](void *p, wl_pointer *device, uint32_t serial, wl_surface *, wl_fixed_t x, wl_fixed_t y) {
++                // Cutefish paints the cursor in the scene.
++                wl_pointer_set_cursor(device, serial, nullptr, 0, 0);
++                self(p).move(x, y);
++            },
++            .leave = [](void *p, wl_pointer *, uint32_t, wl_surface *) { self(p).releaseButtons(); },
++            .motion = [](void *p, wl_pointer *, uint32_t, wl_fixed_t x, wl_fixed_t y) { self(p).move(x, y); },
++            .button = [](void *p, wl_pointer *, uint32_t, uint32_t, uint32_t button, uint32_t state) {
++                auto &h = self(p);
++                bool pressed = state == WL_POINTER_BUTTON_STATE_PRESSED;
++                if (pressed ? h.buttons.insert(button).second : h.buttons.erase(button) != 0)
++                    h.input.onPointerButton(Clock::now(), button, pressed);
++            },
++            .axis = [](void *p, wl_pointer *, uint32_t, uint32_t axis, wl_fixed_t value) {
++                const auto d = wl_fixed_to_double(value);
++                self(p).input.onPointerAxis(Clock::now(),
++                        axis == WL_POINTER_AXIS_VERTICAL_SCROLL ? base::PointF(0, d)
++                                                                : base::PointF(d, 0), false);
++            },
++            .frame = [](void *, wl_pointer *) {},
++            .axis_source = [](void *, wl_pointer *, uint32_t) {},
++            .axis_stop = [](void *p, wl_pointer *, uint32_t, uint32_t) {
++                self(p).input.onPointerAxisStop(Clock::now());
++            },
++            .axis_discrete = [](void *, wl_pointer *, uint32_t, int32_t) {}
++        };
++        static const wl_keyboard_listener keyboards = {
++            // Physical keycodes feed Cutefish's configurable XKB layout and repeat settings.
++            .keymap = [](void *, wl_keyboard *, uint32_t, int fd, uint32_t) { close(fd); },
++            .enter = [](void *, wl_keyboard *, uint32_t, wl_surface *, wl_array *) {},
++            .leave = [](void *p, wl_keyboard *, uint32_t, wl_surface *) { self(p).releaseKeys(); },
++            .key = [](void *p, wl_keyboard *, uint32_t, uint32_t, uint32_t key, uint32_t state) {
++                auto &h = self(p);
++                bool pressed = state == WL_KEYBOARD_KEY_STATE_PRESSED;
++                if (pressed ? h.keys.insert(key).second : h.keys.erase(key) != 0)
++                    h.input.onKey(Clock::now(), key, pressed);
++            },
++            .modifiers = [](void *, wl_keyboard *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {},
++            .repeat_info = [](void *, wl_keyboard *, int32_t, int32_t) {}
++        };
++        static const wl_touch_listener touches = {
++            .down = [](void *p, wl_touch *, uint32_t, uint32_t, wl_surface *, int32_t id,
++                       wl_fixed_t x, wl_fixed_t y) {
++                self(p).input.onTouchDown(Clock::now(), id, self(p).normalized(x, y));
++            },
++            .up = [](void *p, wl_touch *, uint32_t, uint32_t, int32_t id) {
++                self(p).input.onTouchUp(Clock::now(), id);
++            },
++            .motion = [](void *p, wl_touch *, uint32_t, int32_t id, wl_fixed_t x, wl_fixed_t y) {
++                self(p).input.onTouchMotion(Clock::now(), id, self(p).normalized(x, y));
++            },
++            .frame = [](void *p, wl_touch *) { self(p).input.onTouchFrame(Clock::now()); },
++            .cancel = [](void *p, wl_touch *) { self(p).input.onTouchCancel(Clock::now()); }
++        };
++        if (mask & WL_SEAT_CAPABILITY_POINTER) {
++            if (!pointer) {
++                pointer = wl_seat_get_pointer(seat);
++                wl_pointer_add_listener(pointer, &pointers, this);
++            }
++        } else if (pointer) {
++            releaseButtons();
++            if (wl_pointer_get_version(pointer) >= 3) wl_pointer_release(pointer);
++            else wl_pointer_destroy(pointer);
++            pointer = nullptr;
++        }
++        if (mask & WL_SEAT_CAPABILITY_KEYBOARD) {
++            if (!keyboard) {
++                keyboard = wl_seat_get_keyboard(seat);
++                wl_keyboard_add_listener(keyboard, &keyboards, this);
++            }
++        } else if (keyboard) {
++            releaseKeys();
++            if (wl_keyboard_get_version(keyboard) >= 3) wl_keyboard_release(keyboard);
++            else wl_keyboard_destroy(keyboard);
++            keyboard = nullptr;
++        }
++        if (mask & WL_SEAT_CAPABILITY_TOUCH) {
++            if (!touch) {
++                touch = wl_seat_get_touch(seat);
++                wl_touch_add_listener(touch, &touches, this);
++                input.seat()->setHasTouch(true);
++            }
++        } else if (touch) {
++            input.onTouchCancel(Clock::now());
++            input.seat()->setHasTouch(false);
++            if (wl_touch_get_version(touch) >= 3) wl_touch_release(touch);
++            else wl_touch_destroy(touch);
++            touch = nullptr;
++        }
++    }
++
++    void bind(uint32_t id, const char *name, uint32_t version)
++    {
++        if (!compositor && !strcmp(name, "wl_compositor")) {
++            compositor = static_cast<wl_compositor *>(
++                    wl_registry_bind(registry, id, &wl_compositor_interface, std::min(version, 4u)));
++        } else if (!shell && !strcmp(name, "xdg_wm_base")) {
++            shell = static_cast<xdg_wm_base *>(wl_registry_bind(registry, id, &xdg_wm_base_interface, 1));
++            static const xdg_wm_base_listener listener = {
++                [](void *, xdg_wm_base *wm, uint32_t serial) { xdg_wm_base_pong(wm, serial); }
++            };
++            xdg_wm_base_add_listener(shell, &listener, this);
++        } else if (!seat && !strcmp(name, "wl_seat")) {
++            seatId = id;
++            seat = static_cast<wl_seat *>(
++                    wl_registry_bind(registry, id, &wl_seat_interface, std::min(version, 5u)));
++            static const wl_seat_listener listener = {
++                [](void *p, wl_seat *, uint32_t mask) { self(p).capabilities(mask); },
++                [](void *, wl_seat *, const char *) {}
++            };
++            wl_seat_add_listener(seat, &listener, this);
++        }
++    }
++
++    void finish(int code)
++    {
++        if (stopped)
++            return;
++        stopped = true;
++        if (code)
++            CF_CRITICAL(cfWayland) << "Nested Wayland host disconnected or rendering failed";
++        core::mainLoop()->quit(code);
++    }
++
++    void configure(uint32_t serial)
++    {
++        xdg_surface_ack_configure(role, serial);
++        configured = true;
++        if (pendingSize != output.pixelSize) {
++            output.pixelSize = pendingSize;
++            if (target) {
++                wl_egl_window_resize(native, pendingSize.width(), pendingSize.height(), 0, 0);
++                target->resize(pendingSize);
++                owner.resized();
++            }
++        }
++        dirty = true;
++    }
++
++    bool init(const std::string &name, base::Size size, bool fullscreen)
++    {
++        display = wl_display_connect(name.c_str());
++        if (!display)
++            return false;
++        registry = wl_display_get_registry(display);
++        static const wl_registry_listener globals = {
++            [](void *p, wl_registry *, uint32_t id, const char *name, uint32_t version) {
++                self(p).bind(id, name, version);
++            },
++            [](void *p, wl_registry *, uint32_t id) {
++                auto &h = self(p);
++                if (h.seat && id == h.seatId) {
++                    h.capabilities(0);
++                    if (wl_seat_get_version(h.seat) >= 5) wl_seat_release(h.seat);
++                    else wl_seat_destroy(h.seat);
++                    h.seat = nullptr;
++                }
++            }
++        };
++        wl_registry_add_listener(registry, &globals, this);
++        if (wl_display_roundtrip(display) < 0 || !compositor || !shell) {
++            CF_CRITICAL(cfWayland) << "Nested host requires wl_compositor and xdg_wm_base";
++            return false;
++        }
++
++        output.name = "Cutefish-1";
++        output.model = "Nested Wayland";
++        output.pixelSize = pendingSize = size;
++        output.refreshMilliHz = 60000;
++        output.preferred = true;
++        surface = wl_compositor_create_surface(compositor);
++        role = xdg_wm_base_get_xdg_surface(shell, surface);
++        window = xdg_surface_get_toplevel(role);
++        static const xdg_surface_listener surfaces = {
++            [](void *p, xdg_surface *, uint32_t serial) { self(p).configure(serial); }
++        };
++        static const xdg_toplevel_listener windows = {
++            .configure = [](void *p, xdg_toplevel *, int32_t w, int32_t h, wl_array *) {
++                auto &size = self(p).pendingSize;
++                if (w > 8192 || h > 8192) {
++                    self(p).finish(1);
++                    return;
++                }
++                size = base::Size(w > 0 ? w : size.width(), h > 0 ? h : size.height());
++            },
++            .close = [](void *p, xdg_toplevel *) { self(p).finish(0); }
++        };
++        xdg_surface_add_listener(role, &surfaces, this);
++        xdg_toplevel_add_listener(window, &windows, this);
++        xdg_toplevel_set_app_id(window, "org.cutefish.Desktop");
++        xdg_toplevel_set_title(window, "Cutefish Desktop");
++        if (fullscreen)
++            xdg_toplevel_set_fullscreen(window, nullptr);
++        wl_surface_commit(surface);
++        if (wl_display_roundtrip(display) < 0 || stopped)
++            return false;
++
++        native = wl_egl_window_create(surface, output.pixelSize.width(), output.pixelSize.height());
++        renderer = render::EglRenderer::createWayland(display);
++        if (!native || !renderer)
++            return false;
++        target = renderer->createWaylandTarget(native, output.pixelSize);
++        if (!target)
++            return false;
++
++        auto *loop = core::mainLoop();
++        watch = loop->watch(wl_display_get_fd(display), EPOLLIN, [this](uint32_t events) {
++            if (stopped)
++                return;
++            if (events & (EPOLLERR | EPOLLHUP)) {
++                finish(1);
++                return;
++            }
++            if ((events & EPOLLIN) && wl_display_prepare_read(display) == 0
++                && wl_display_read_events(display) < 0)
++                finish(1);
++        });
++        hook = loop->addPrepareHook([this] { prepare(); });
++        return watch != 0;
++    }
++
++    void prepare()
++    {
++        // EGL can drain the host socket into libwayland's default queue while
++        // dispatching its own queue. Drain pending events even without EPOLLIN.
++        if (stopped)
++            return;
++        if (wl_display_dispatch_pending(display) < 0) {
++            finish(1);
++            return;
++        }
++        if (!stopped && configured && !frame && dirty) {
++            dirty = false;
++            if (!draw()) {
++                finish(1);
++                return;
++            }
++            if (wl_display_dispatch_pending(display) < 0) {
++                finish(1);
++                return;
++            }
++            if (dirty && !frame)
++                core::mainLoop()->post([] {});
++        }
++        const bool blocked = wl_display_flush(display) < 0;
++        if (blocked && errno != EAGAIN) {
++            finish(1);
++            return;
++        }
++        core::mainLoop()->setWatchEvents(watch, EPOLLIN | (blocked ? EPOLLOUT : 0));
++    }
++
++    bool draw()
++    {
++        const double time = nowNs() / 1e6;
++        inner.frameStarted(time);
++        const render::OutputRenderContext context{
++            output.name, base::Rect(output.position, output.logicalSize()), output.pixelSize,
++            output.renderScale, 0, generation + 1, output.nativeContentRect
++        };
++        if (generation && !scene.hasDamage(context) && !inner.awaitsFrame(context.logicalViewport)
++            && !owner.capturePending())
++            return true;
++        renderer->setOutputContext(context);
++        renderer->frameTime = time;
++        secureFrame = owner.secure(time);
++        if (!renderer->beginFrame(target.get()))
++            return false;
++        inner.updateTextures(*renderer);
++        inner.frameSubmittedForOutput(context.logicalViewport, ++generation);
++        scene.render(*renderer);
++        inner.outputRendered(*renderer);
++
++        static const wl_callback_listener callback = {
++            [](void *p, wl_callback *cb, uint32_t) {
++                auto &h = self(p);
++                wl_callback_destroy(cb);
++                h.frame = nullptr;
++                if (h.generation == 1)
++                    CF_INFO(cfWayland) << "Nested Wayland frame callback received";
++                if (h.secureFrame && h.owner.secure(nowNs() / 1e6))
++                    h.owner.secureFrame();
++                h.inner.outputPresented(h.generation, nowNs());
++                h.dirty = true;
++            }
++        };
++        frame = wl_surface_frame(surface);
++        wl_callback_add_listener(frame, &callback, this);
++        if (!renderer->endFrame())
++            return false;
++        renderer->frameTime = -1;
++        inner.frameDrawn(uint32_t(nowNs() / 1000000), generation);
++        inner.outputDrawn(generation, nowNs());
++        return true;
++    }
++
++    void stop()
++    {
++        stopped = true;
++        if (hook) core::mainLoop()->removePrepareHook(hook);
++        if (watch) core::mainLoop()->unwatch(watch);
++        hook = watch = 0;
++    }
++
++    ~Host()
++    {
++        stop();
++        if (target) renderer->releaseTarget(target.get());
++        target.reset();
++        renderer.reset();
++        if (native) wl_egl_window_destroy(native);
++        if (frame) wl_callback_destroy(frame);
++        if (keyboard) wl_keyboard_destroy(keyboard);
++        if (pointer) wl_pointer_destroy(pointer);
++        if (touch) wl_touch_destroy(touch);
++        if (seat) wl_seat_destroy(seat);
++        if (window) xdg_toplevel_destroy(window);
++        if (role) xdg_surface_destroy(role);
++        if (surface) wl_surface_destroy(surface);
++        if (shell) xdg_wm_base_destroy(shell);
++        if (compositor) wl_compositor_destroy(compositor);
++        if (registry) wl_registry_destroy(registry);
++        if (display) wl_display_disconnect(display);
++    }
++};
++
++NestedBackend::NestedBackend(compositor::Compositor &inner, compositor::Output &output,
++                             input::InputManager &input, scene::Scene &scene)
++    : m_host(new Host{*this, inner, output, input, scene})
++{
++}
++
++NestedBackend::~NestedBackend() = default;
++
++bool NestedBackend::init(const std::string &display, base::Size size, bool fullscreen)
++{
++    return m_host->init(display, size, fullscreen);
++}
++
++render::EglRenderer *NestedBackend::renderer() const { return m_host->renderer.get(); }
++void NestedBackend::schedule() { m_host->dirty = true; }
++void NestedBackend::stop() { m_host->stop(); }
++
++} // namespace cutefish::backend
+diff --git a/src/backend/nested/nested_backend.h b/src/backend/nested/nested_backend.h
+new file mode 100644
+index 0000000..e8e8951
+--- /dev/null
++++ b/src/backend/nested/nested_backend.h
+@@ -0,0 +1,41 @@
++// SPDX-License-Identifier: BSD-3-Clause
++#pragma once
++
++#include <functional>
++#include <memory>
++#include <string>
++#include "base/geometry.h"
++
++namespace cutefish {
++namespace compositor { class Compositor; struct Output; }
++namespace input { class InputManager; }
++namespace scene { class Scene; }
++namespace render { class EglRenderer; }
++
++namespace backend {
++
++// The host is a Wayland client. Its protocol objects never enter the inner server.
++class NestedBackend
++{
++public:
++    NestedBackend(compositor::Compositor &, compositor::Output &, input::InputManager &,
++                  scene::Scene &);
++    ~NestedBackend();
++
++    bool init(const std::string &display, base::Size size, bool fullscreen);
++    render::EglRenderer *renderer() const;
++    void schedule();
++    void stop();
++
++    std::function<void()> resized;
++    std::function<bool(double)> secure;
++    std::function<void()> secureFrame;
++    std::function<bool()> capturePending;
++
++private:
++    struct Host;
++    std::unique_ptr<Host> m_host;
++};
++
++} // namespace backend
++} // namespace cutefish
+diff --git a/src/core/compositor_options.cpp b/src/core/compositor_options.cpp
+index 7b6f154..9d064a0 100644
+--- a/src/core/compositor_options.cpp
++++ b/src/core/compositor_options.cpp
+@@ -5,6 +5,8 @@
+ #include "core/compositor_options.h"
+ 
+ #include <fcntl.h>
++#include <cstdlib>
++#include <filesystem>
+ 
+ #include "base/command_line.h"
+ #include "base/strings.h"
+@@ -24,6 +26,9 @@ std::optional<CompositorOptions> CompositorOptions::parse(int argc, char **argv)
+     parser.addOption({"no-drm", "Run the Wayland server only, without acquiring a display."});
+     parser.addOption({"headless-outputs", "Number of deterministic virtual outputs in --no-drm mode.",
+                       "count", "1"});
++    parser.addOption({"nested-wayland", "Render the desktop on the outer WAYLAND_DISPLAY."});
++    parser.addOption({"nested-size", "Initial nested window size before host configuration.",
++                      "WIDTHxHEIGHT", "1280x720"});
+     parser.addOption({"wm-demo", "Enable development-only F1–F9 WM shortcuts."});
+     parser.addOption({"wm-demo-script",
+                       "Development only: drive the window manager through a timed sequence "
+@@ -127,6 +132,52 @@ std::optional<CompositorOptions> CompositorOptions::parse(int argc, char **argv)
+     options.xwaylandReadyFile = parser.value("xwayland-ready-file");
+     options.logRules = parser.value("log-rules");
+ 
++    const char *host = std::getenv("CUTEFISH_NESTED_WAYLAND");
++    if (parser.isSet("nested-wayland") || (host && *host)) {
++        const auto invalid = [](const char *message) {
++            CF_CRITICAL(base::LogCategory::defaultCategory()) << message;
++            return std::nullopt;
++        };
++        if (options.noDrm || options.login || parser.isSet("drm-device")
++            || parser.isSet("headless-outputs"))
++            return invalid("Nested Wayland cannot be combined with DRM, headless or login options");
++        const std::string size = parser.value("nested-size");
++        const auto split = size.find('x');
++        const auto w = base::strings::toNumber<int>(size.substr(0, split));
++        const auto h = base::strings::toNumber<int>(size.substr(split + 1));
++        if (split == std::string::npos || !w || !h || *w < 1 || *w > 8192 || *h < 1 || *h > 8192)
++            return invalid("Invalid --nested-size, expected WIDTHxHEIGHT within 1..8192");
++        options.nestedWidth = *w;
++        options.nestedHeight = *h;
++        if (const char *fullscreen = std::getenv("CUTEFISH_NESTED_FULLSCREEN"))
++            options.nestedFullscreen = std::string_view(fullscreen) != "0";
++        if (!host || !*host)
++            host = std::getenv("WAYLAND_DISPLAY");
++        const char *runtime = std::getenv("XDG_RUNTIME_DIR");
++        if (!runtime || *runtime != '/' || !host || !*host || std::getenv("WAYLAND_SOCKET"))
++            return invalid("Nested Wayland requires a host socket name, XDG_RUNTIME_DIR and no WAYLAND_SOCKET");
++        if (options.socketName.empty())
++            options.socketName = "wayland-cutefish";
++        if (options.socketName.find('/') != std::string::npos)
++            return invalid("Use a relative socket name for the inner Wayland server");
++        namespace fs = std::filesystem;
++        const auto outer = fs::path(runtime) / host;
++        const auto inner = fs::path(runtime) / options.socketName;
++        std::error_code error;
++        if (!fs::is_socket(outer, error))
++            return invalid("Nested Wayland host socket does not exist");
++        if (fs::equivalent(outer, inner, error))
++            return invalid("Host and inner Wayland sockets must be distinct");
++        options.nestedDisplay = outer.string();
++        options.xwaylandSoftware = true;
++        // Child processes belong to the inner session.
++        setenv("WAYLAND_DISPLAY", options.socketName.c_str(), 1);
++        unsetenv("CUTEFISH_NESTED_WAYLAND");
++        unsetenv("CUTEFISH_NESTED_FULLSCREEN");
++    } else if (parser.isSet("nested-size")) {
++        CF_CRITICAL(base::LogCategory::defaultCategory()) << "--nested-size requires nested mode";
++        return std::nullopt;
++    }
+     return options;
+ }
+ 
+diff --git a/src/core/compositor_options.h b/src/core/compositor_options.h
+index 02355a7..3c8ae9d 100644
+--- a/src/core/compositor_options.h
++++ b/src/core/compositor_options.h
+@@ -20,6 +20,10 @@ struct CompositorOptions {
+     std::string socketName;
+     std::string drmDevice;
+     bool noDrm = false;
++    std::string nestedDisplay;
++    bool nestedFullscreen = true;
++    int nestedWidth = 1280;
++    int nestedHeight = 720;
+     int headlessOutputs = 1;
+     bool wmDemo = false;
+     bool wmDemoScript = false;
+diff --git a/src/core/compositor_shell.cpp b/src/core/compositor_shell.cpp
+index ee9f24b..e830abb 100644
+--- a/src/core/compositor_shell.cpp
++++ b/src/core/compositor_shell.cpp
+@@ -25,6 +25,7 @@
+ #include "backend/drm/drm_backend.h"
+ #include "backend/drm/drm_output.h"
+ #include "backend/headless/headless_backend.h"
++#include "backend/nested/nested_backend.h"
+ #include "backend/input/libinput_backend.h"
+ #include "backend/session/libseat_session.h"
+ #include "base/dbus.h"
+@@ -555,7 +556,7 @@ bool CompositorShell::init()
+         return m_seat.cursorPosition();
+     });
+     m_screenSaver.registerService();
+-    if (!m_options.noDrm && !m_options.login)
++    if (!m_options.noDrm && !m_options.login && m_options.nestedDisplay.empty())
+         m_sleepLock.start();
+     m_seat.setSessionGate(&m_sessionController);
+     m_windowManager.setSessionGate(&m_sessionController);
+@@ -589,6 +590,8 @@ bool CompositorShell::init()
+                 m_windowManager.overview());
+         // A frame drawn ahead keeps the overview's first frame after idle on time.
+         m_gestureHandler->setWarmUp([this] {
++            if (!m_backend)
++                return;
+             m_backend->expectAnimation();
+             for (const auto &output : m_backend->allOutputs())
+                 output->warmUp();
+@@ -602,7 +605,7 @@ bool CompositorShell::init()
+                                                            m_inputManager.eventSink());
+     m_inputManager.setEventSink(m_powerButton.get());
+     // Elsewhere logind keeps the key and powers the machine off.
+-    if (!m_options.noDrm && !m_options.login)
++    if (!m_options.noDrm && !m_options.login && m_options.nestedDisplay.empty())
+         m_powerButton->start();
+ 
+     if (!m_options.login) {
+@@ -662,7 +665,10 @@ bool CompositorShell::init()
+     }));
+     m_scene.root()->setChangeCallback([this] { scheduleSceneSync(); });
+ 
+-    if (m_options.noDrm) {
++    if (!m_options.nestedDisplay.empty()) {
++        if (!initNested())
++            return false;
++    } else if (m_options.noDrm) {
+         if (!initHeadless())
+             return false;
+     } else {
+@@ -1082,6 +1088,8 @@ void CompositorShell::applyScale()
+ 
+ void CompositorShell::scheduleSceneSync()
+ {
++    if (m_nested)
++        m_nested->schedule();
+     if (!m_sceneSync.isActive())
+         m_sceneSync.start();
+ }
+@@ -1123,6 +1131,34 @@ bool CompositorShell::initHeadless()
+     return true;
+ }
+ 
++bool CompositorShell::initNested()
++{
++    m_nested = std::make_unique<backend::NestedBackend>(m_compositor, m_outputModel,
++                                                         m_inputManager, m_scene);
++    m_nested->resized = [this] { applyScale(); };
++    m_nested->secure = [this](double time) {
++        return m_sessionController.isBlocked() && m_secureScene.isSettled(time);
++    };
++    m_nested->secureFrame = [this] { m_sessionController.notifyFramePresented(); };
++    m_nested->capturePending = [this] {
++        return m_globals->imageCapture()->hasPending(m_outputModel.name);
++    };
++    if (!m_nested->init(m_options.nestedDisplay, {m_options.nestedWidth, m_options.nestedHeight},
++                        m_options.nestedFullscreen)) {
++        CF_CRITICAL(cfWayland) << "Cannot initialize nested Wayland/EGL on"
++                               << m_options.nestedDisplay;
++        return false;
++    }
++    // Inner clients use SHM; there is no DRM device for dmabuf feedback.
++    m_globals->imageCapture()->setRenderer(m_nested->renderer());
++    m_outputGlobal = wayland::createOutputGlobal(m_server->display(), &m_outputModel);
++    if (!m_outputGlobal)
++        return false;
++    m_outputGlobals.push_back(m_outputGlobal);
++    applyScale();
++    return true;
++}
++
+ bool CompositorShell::initDrm()
+ {
+     m_session = backend::LibseatSession::create();
+@@ -1290,7 +1326,7 @@ bool CompositorShell::initDisplay()
+                                                 "another hardware event or seat activation";
+                 }));
+         m_topologyCoordinator->start();
+-    } else {
++    } else if (!m_nested) {
+         display::DisplayPreferences preferences;
+         auto restored = preferences.restore(*m_displayManager.hardware(),
+                                             m_displayManager.applied()->revision);
+@@ -1345,6 +1381,8 @@ CompositorShell::~CompositorShell()
+     m_seat.removeObserver(this);
+     // Input stops before the clients do: a pointer or keyboard must not be
+     // dispatched to while its client is being torn down.
++    if (m_nested)
++        m_nested->stop();
+     m_inputBackend.reset();
+     m_topologyCoordinator.reset();
+     m_displayService.reset();
+@@ -1411,6 +1449,7 @@ CompositorShell::~CompositorShell()
+     // Outside the scene, so released by hand: a texture outliving the backend
+     // keeps its EGL display up while the GBM device under it is destroyed.
+     m_decorationTheme.clearTextures();
++    m_nested.reset();
+     m_backend.reset();
+     m_session.reset();
+ }
+diff --git a/src/core/compositor_shell.h b/src/core/compositor_shell.h
+index ace9c55..b6eeadb 100644
+--- a/src/core/compositor_shell.h
++++ b/src/core/compositor_shell.h
+@@ -52,6 +52,7 @@ namespace cutefish {
+ namespace backend {
+ class DrmBackend;
+ class HeadlessBackend;
++class NestedBackend;
+ class LibinputBackend;
+ class LibseatSession;
+ } // namespace backend
+@@ -148,6 +149,7 @@ private:
+ 
+     bool initWayland();
+     bool initHeadless();
++    bool initNested();
+     void initKeyboard();
+     void initComputerControl();
+     void initAccelerators();
+@@ -331,6 +333,7 @@ private:
+     std::unique_ptr<xwayland::XwaylandServer> m_xwayland;
+     std::unique_ptr<wayland::ShellControlChannel> m_shellControl;
+     std::unique_ptr<backend::HeadlessBackend> m_headless;
++    std::unique_ptr<backend::NestedBackend> m_nested;
+ 
+     std::unique_ptr<display::DisplayRuntime> m_displayRuntime;
+     std::unique_ptr<display::DisplayTopologyCoordinator> m_topologyCoordinator;
+diff --git a/src/display/display_runtime.cpp b/src/display/display_runtime.cpp
+index 37452a8..4e1238f 100644
+--- a/src/display/display_runtime.cpp
++++ b/src/display/display_runtime.cpp
+@@ -267,7 +267,10 @@ void DisplayRuntime::initialize(DisplayManager &displayManager, backend::DrmBack
+     const auto &models = outputModels;
+     DisplayIdentity identity;
+     identity.rememberPersistentKeys(DisplayPreferences().persistentKeys());
+-    const auto snapshot = discover(backend, models, compositorInstanceId, 1, identity);
++    // The nested host may resize the same virtual output more than once.
++    const auto generation = !backend && displayManager.hardware()
++            ? displayManager.hardware()->topologyGeneration + 1 : 1;
++    const auto snapshot = discover(backend, models, compositorInstanceId, generation, identity);
+     if (!displayManager.installHardware(snapshot))
+         return;
+ 
+@@ -291,7 +294,7 @@ void DisplayRuntime::initialize(DisplayManager &displayManager, backend::DrmBack
+     }
+     cutefish::display::AppliedConfiguration applied;
+     applied.compositorInstanceId = compositorInstanceId;
+-    applied.topologyGeneration = 1;
++    applied.topologyGeneration = generation;
+     applied.revision = displayManager.applied() ? displayManager.applied()->revision + 1 : 1;
+     applied.physicalDisplays = displayManager.hardware()->displays;
+     applied.logicalDisplays = std::move(logicalDisplays);
+diff --git a/src/render/egl_context.cpp b/src/render/egl_context.cpp
+index fd094f9..7aedbe5 100644
+--- a/src/render/egl_context.cpp
++++ b/src/render/egl_context.cpp
+@@ -100,6 +100,16 @@ std::shared_ptr<EglContext> EglContext::create(gbm_device *device, uint32_t form
+     return context;
+ }
+ 
++std::shared_ptr<EglContext> EglContext::createWayland(wl_display *display)
++{
++    auto context = std::shared_ptr<EglContext>(new EglContext);
++    // Wayland window configs do not have a GBM fourcc.
++    if (!context->initialize(eglGetPlatformDisplay(EGL_PLATFORM_WAYLAND_KHR, display, nullptr),
++                             0, -1))
++        return nullptr;
++    return context;
++}
++
+ std::shared_ptr<EglContext> EglContext::createSurfaceless(int alphaSize)
+ {
+     auto context = std::shared_ptr<EglContext>(new EglContext);
+@@ -139,6 +149,10 @@ bool EglContext::initialize(EGLDisplay display, uint32_t format, int alphaSize)
+     if (!eglChooseConfig(m_display, attributes, configs.data(), count, &count))
+         return false;
+     for (int i = 0; i < count; ++i) {
++        if (alphaSize < 0 && !format) {
++            m_config = configs[i];
++            break;
++        }
+         EGLint value = 0;
+         if (eglGetConfigAttrib(m_display, configs[i],
+                                alphaSize < 0 ? EGL_NATIVE_VISUAL_ID : EGL_ALPHA_SIZE, &value)
+diff --git a/src/render/egl_context.h b/src/render/egl_context.h
+index e9c1b8e..60df25b 100644
+--- a/src/render/egl_context.h
++++ b/src/render/egl_context.h
+@@ -11,6 +11,7 @@
+ #include <string_view>
+ 
+ struct gbm_device;
++struct wl_display;
+ 
+ namespace cutefish::render {
+ 
+@@ -25,6 +26,7 @@ class EglContext
+ public:
+     static std::shared_ptr<EglContext> create(gbm_device *device, uint32_t format);
+     static std::shared_ptr<EglContext> createSurfaceless(int alphaSize = 8);
++    static std::shared_ptr<EglContext> createWayland(wl_display *display);
+     ~EglContext();
+     EglContext(const EglContext &) = delete;
+     EglContext &operator=(const EglContext &) = delete;
+diff --git a/src/render/egl_render_target.h b/src/render/egl_render_target.h
+index 7af8b2c..bdf00dc 100644
+--- a/src/render/egl_render_target.h
++++ b/src/render/egl_render_target.h
+@@ -48,6 +48,11 @@ public:
+                         const OutputRenderContext &context);
+     bool swap(EglSwapState &state);
+     void invalidate();
++    void resize(base::Size size)
++    {
++        m_size = size;
++        invalidate();
++    }
+ 
+ private:
+     base::Rect m_frameDamage;
+diff --git a/src/render/egl_renderer.cpp b/src/render/egl_renderer.cpp
+index 40e620a..a22dc0e 100644
+--- a/src/render/egl_renderer.cpp
++++ b/src/render/egl_renderer.cpp
+@@ -73,6 +73,30 @@ std::unique_ptr<EglRenderTarget> EglRenderer::createTarget(gbm_surface *surface,
+     return target;
+ }
+ 
++std::unique_ptr<EglRenderer> EglRenderer::createWayland(wl_display *display)
++{
++    auto context = EglContext::createWayland(display);
++    if (!context)
++        return nullptr;
++    return std::unique_ptr<EglRenderer>(new EglRenderer(std::move(context), nullptr));
++}
++
++std::unique_ptr<EglRenderTarget> EglRenderer::createWaylandTarget(wl_egl_window *window,
++                                                                  base::Size size)
++{
++    const auto display = m_context->display();
++    const auto surface = eglCreatePlatformWindowSurface(display, m_context->config(), window, nullptr);
++    if (surface == EGL_NO_SURFACE)
++        return nullptr;
++    auto target = std::make_unique<EglRenderTarget>(display, surface, nullptr, size);
++    if (!m_context->makeCurrent(surface) || !initPrograms())
++        return nullptr;
++    m_lastTarget = target.get();
++    // wl_surface.frame paces the main loop, so do not wait twice.
++    eglSwapInterval(display, 0);
++    return target;
++}
++
+ bool EglRenderer::initPrograms(const char *fragmentOverride, const char *externalOverride,
+                                const char *backdropOverride)
+ {
+diff --git a/src/render/egl_renderer.h b/src/render/egl_renderer.h
+index 8a44eaf..54341c7 100644
+--- a/src/render/egl_renderer.h
++++ b/src/render/egl_renderer.h
+@@ -33,6 +33,8 @@
+ 
+ struct gbm_device;
+ struct gbm_surface;
++struct wl_display;
++struct wl_egl_window;
+ 
+ namespace cutefish::render {
+ 
+@@ -48,6 +50,9 @@ public:
+ 
+     std::unique_ptr<EglRenderTarget> createTarget(gbm_surface *surface, const base::Size &size);
+ 
++    static std::unique_ptr<EglRenderer> createWayland(wl_display *display);
++    std::unique_ptr<EglRenderTarget> createWaylandTarget(wl_egl_window *window, base::Size size);
++
+     // Must be called before an output destroys its target.
+     void releaseTarget(EglRenderTarget *target);
+ 

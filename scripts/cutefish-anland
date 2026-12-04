@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# Run the full Cutefish session as a client of Anland 6.
+set -euo pipefail
+
+fail() { printf 'cutefish-anland: %s\n' "$*" >&2; exit 1; }
+argument_error() { printf 'cutefish-anland: %s\n' "$*" >&2; exit 2; }
+
+usage() {
+    cat <<'HELP'
+Usage: cutefish-anland [options]
+
+  --host-socket PATH   Anland Wayland socket (default: /run/anland/wayland-0)
+  --socket NAME        Cutefish client socket (default: wayland-cutefish)
+  --windowed           Open in a window (fullscreen is the default)
+  --fullscreen         Request fullscreen
+  --check              Check the runtime, host socket and nested backend
+  -h, --help           Show this help
+
+ANLAND_RUNTIME_DIR can override /run/anland. Run as a regular container user.
+HELP
+}
+
+host_runtime=${ANLAND_RUNTIME_DIR:-/run/anland}
+host_socket=${host_runtime%/}/wayland-0
+inner_socket=wayland-cutefish
+fullscreen=1
+check_only=false
+while (($#)); do
+    case "$1" in
+        --host-socket|--socket)
+            (($# >= 2)) && [[ -n $2 && $2 != --* ]] || argument_error "$1 requires a value"
+            case "$1" in
+                --host-socket) host_socket=$2 ;;
+                --socket) inner_socket=$2 ;;
+            esac
+            shift
+            ;;
+        --windowed) fullscreen=0 ;;
+        --fullscreen) fullscreen=1 ;;
+        --check) check_only=true ;;
+        -h|--help) usage; exit 0 ;;
+        *) argument_error "unsupported option $1 (see --help)" ;;
+    esac
+    shift
+done
+
+[[ $host_socket == /* ]] || argument_error 'the host socket must be an absolute path'
+[[ $inner_socket =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || argument_error 'invalid Cutefish socket name'
+((EUID != 0)) || fail 'run as a regular user inside the container (su - cutefish)'
+
+runtime_dir=${XDG_RUNTIME_DIR:-/run/user/$EUID}
+[[ $runtime_dir == /* && -d $runtime_dir && -O $runtime_dir && ! -L $runtime_dir ]] || \
+    fail "no private runtime directory owned by the session user at $runtime_dir; start a PAM/logind session"
+[[ $(stat -c %a -- "$runtime_dir") == 700 ]] || fail "runtime directory must have mode 700: $runtime_dir"
+[[ -S $host_socket ]] || fail "no Anland Wayland socket at $host_socket; start Anland 6 and check the Droidspaces runtime mount"
+[[ -w $host_socket ]] || fail "the session user cannot connect to the Anland Wayland socket at $host_socket"
+
+inner_path=${runtime_dir%/}/$inner_socket
+control_path=$inner_path-shell.control
+check_socket_path_lengths() {
+    local LC_ALL=C
+    ((${#host_socket} <= 107)) || fail "Anland Wayland socket path is too long: $host_socket"
+    ((${#control_path} <= 107)) || fail "Cutefish shell socket path is too long: $control_path"
+}
+check_socket_path_lengths
+for path in "$inner_path" "$inner_path.lock" "$control_path"; do
+    [[ ! $path -ef $host_socket ]] || fail "socket collision between Cutefish and Anland at $path"
+    if [[ $check_only == false && ( -e $path || -L $path ) ]]; then
+        fail "Cutefish socket path already exists: $path; check for a running session or use --socket NAME"
+    fi
+done
+
+command -v cutefish-compositor >/dev/null || fail 'cutefish-compositor is missing; use the Anland 6 image'
+if ! compositor_help=$(cutefish-compositor --help 2>&1) || [[ $compositor_help != *--nested-wayland* ]]; then
+    fail 'the installed compositor lacks the nested Wayland backend; use the Anland 6 image'
+fi
+command -v cutefish-session >/dev/null || fail 'cutefish-session is missing'
+command -v dbus-run-session >/dev/null || fail 'dbus-run-session is missing'
+
+if [[ $check_only == true ]]; then
+    printf 'Anland socket: %s\nCutefish socket: %s\nNested Wayland backend: available\n' "$host_socket" "$inner_path"
+    exit 0
+fi
+
+# The session supervises the compositor and publishes this inner socket to apps.
+# Only its compositor uses the outer socket given by the nested backend settings.
+export XDG_RUNTIME_DIR=$runtime_dir WAYLAND_DISPLAY=$inner_socket
+export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=Cutefish XDG_SESSION_DESKTOP=Cutefish DESKTOP_SESSION=Cutefish
+export CUTEFISH_HOST_DISPLAY=$host_socket CUTEFISH_NESTED_WAYLAND=$host_socket CUTEFISH_NESTED_FULLSCREEN=$fullscreen
+unset DISPLAY XAUTHORITY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS
+printf 'Starting Cutefish on Anland at %s (client socket %s)\n' "$host_socket" "$inner_path" >&2
+exec dbus-run-session -- cutefish-session

@@ -6,10 +6,20 @@ on:
         description: 'Artifact version (letters, digits, dots, underscores and hyphens)'
         required: true
         default: 'nightly'
+      profile:
+        description: 'RootFS profile'
+        type: choice
+        options: [headless, anland6]
+        default: anland6
+      gpu_driver:
+        description: 'GPU driver (headless requires stock)'
+        type: choice
+        options: [kgsl, stock]
+        default: kgsl
       publish:
         description: 'Publish successful build as a GitHub prerelease'
         type: boolean
-        default: false
+        default: true
 permissions:
   contents: read
 concurrency:
@@ -27,13 +37,16 @@ jobs:
       - name: Build and verify ARM64 image, then export RootFS
         env:
           REQUESTED_VERSION: ${{ inputs.version }}
-        run: bash build.sh --version "${REQUESTED_VERSION}-${GITHUB_RUN_NUMBER}"
+          PROFILE: ${{ inputs.profile }}
+          GPU_DRIVER: ${{ inputs.gpu_driver }}
+        run: bash build.sh --version "${REQUESTED_VERSION}-${GITHUB_RUN_NUMBER}" --profile "$PROFILE" --gpu-driver "$GPU_DRIVER"
       - uses: actions/upload-artifact@v4
         with:
           name: cutefish-arm64-rootfs
           path: dist/*
           if-no-files-found: error
           retention-days: 14
+          compression-level: 0
   release:
     if: ${{ inputs.publish }}
     needs: build
@@ -56,4 +69,4 @@ jobs:
           gh release create "rootfs-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" ./* \
             --target "$COMMIT" --prerelease \
             --title "Cutefish ARM64 experimental RootFS #${GITHUB_RUN_NUMBER}" \
-            --notes 'Debian 13 ARM64 + Cutefish Nightly. Image/package checks passed. Android boot and visible desktop output are not device-verified. Anland is not integrated. See README before importing.'
+            --notes 'Debian 13 ARM64 + Cutefish Nightly. Image/package checks passed. Android boot and visible desktop output are not device-verified. Anland 6 nested desktop is experimental and requires matching host module/APK. See README before importing.'

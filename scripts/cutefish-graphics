@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+fail() { printf 'cutefish-graphics: %s\n' "$*" >&2; exit 1; }
+argument_error() { printf 'cutefish-graphics: %s\n' "$*" >&2; exit 2; }
+
+usage() {
+    cat <<'HELP'
+Usage: cutefish-graphics doctor [--host-socket PATH]
+       cutefish-graphics install [--1|--2|--3] [--choose-version]
+       cutefish-graphics restore
+
+doctor  Check Anland and report the GPU device and installed Mesa packages.
+install Install upstream ARM64 Mesa for Android containers. Source --1 selects
+        GitHub, --2 selects its proxy, and --3 selects CNB.
+restore Restore Debian Mesa packages with the upstream installer.
+
+Run doctor as the desktop user and install or restore as container root.
+HELP
+}
+
+doctor() {
+    local host_runtime=${ANLAND_RUNTIME_DIR:-/run/anland} status=0
+    local host_socket=${host_runtime%/}/wayland-0
+    if (($#)); then
+        (($# == 2)) && [[ $1 == --host-socket && $2 == /* ]] || \
+            argument_error 'doctor accepts only --host-socket PATH'
+        host_socket=$2
+    fi
+
+    printf 'Architecture: %s\n' "$(uname -m)"
+    if [[ ! -c /dev/kgsl-3d0 ]]; then
+        printf 'GPU device /dev/kgsl-3d0: missing\n'
+    elif [[ -r /dev/kgsl-3d0 && -w /dev/kgsl-3d0 ]]; then
+        printf 'GPU device /dev/kgsl-3d0: read/write permissions available\n'
+    else
+        printf 'GPU device /dev/kgsl-3d0: permission denied for UID %s\n' "$EUID"
+    fi
+    printf 'Mesa packages:\n'
+    dpkg-query -W -f='  ${binary:Package}\t${Version}\n' \
+        libegl-mesa0 libgbm1 libgl1-mesa-dri mesa-vulkan-drivers 2>/dev/null || true
+
+    "$script_dir/cutefish-anland" --check --host-socket "$host_socket" || status=$?
+    if [[ -S $host_socket ]] && command -v wayland-info >/dev/null; then
+        if timeout 5s env -u WAYLAND_SOCKET WAYLAND_DISPLAY="$host_socket" wayland-info >/dev/null; then
+            printf 'Anland Wayland connection: working\n'
+        else
+            printf 'cutefish-graphics: Anland Wayland connection failed at %s\n' "$host_socket" >&2
+            status=1
+        fi
+    fi
+    return "$status"
+}
+
+script_dir=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
+action=${1:-help}
+if (($#)); then shift; fi
+case "$action" in
+    doctor) doctor "$@"; exit ;;
+    install)
+        for option in "$@"; do
+            case "$option" in
+                -1|--1|-2|--2|-3|--3|--choose-version) ;;
+                *) argument_error "unsupported install option $option (see --help)" ;;
+            esac
+        done
+        ;;
+    restore)
+        (($# == 0)) || argument_error 'restore accepts no options'
+        set -- --uninstall
+        ;;
+    help|-h|--help) usage; exit 0 ;;
+    *) argument_error "unsupported action $action (see --help)" ;;
+esac
+
+((EUID == 0)) || fail "run $action as container root"
+installer=$script_dir/../lib/cutefish-graphics/install-mesa
+[[ -x $installer ]] || fail 'the verified Mesa installer is missing; use the Anland 6 image'
+exec "$installer" --mesa-only "$@"

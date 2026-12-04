@@ -1,5 +1,6 @@
 # syntax=docker/dockerfile:1
-FROM debian:trixie AS rootfs
+ARG ROOTFS_PROFILE=headless
+FROM debian:trixie AS base
 ARG TARGETARCH
 ARG BUILD_VERSION=dev
 ENV DEBIAN_FRONTEND=noninteractive
@@ -51,3 +52,47 @@ RUN chmod 755 /usr/local/bin/cutefish-headless /usr/local/sbin/verify-cutefish-r
     find /var/log -type f -exec truncate -s 0 {} +
 STOPSIGNAL SIGRTMIN+3
 CMD ["/sbin/init"]
+
+# Build the downstream compositor without retaining compilers in the RootFS.
+FROM base AS nested-build
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential cmake ninja-build pkg-config git gettext python3 \
+    libwayland-dev libwayland-bin wayland-protocols libegl-dev libgles-dev \
+    libgbm-dev libdrm-dev libxkbcommon-dev libinput-dev libseat-dev libudev-dev \
+    libsystemd-dev libpam0g-dev libpipewire-0.3-dev \
+    libharfbuzz-dev libfreetype-dev libfontconfig-dev libicu-dev \
+    libxcb1-dev libxcb-composite0-dev libxcb-xfixes0-dev libxcb-shape0-dev libxcb-sync-dev \
+    weston wayland-utils && rm -rf /var/lib/apt/lists/*
+COPY patches/ /source/patches/
+COPY tests/nested/ /source/tests/nested/
+COPY scripts/build-nested-compositor.sh /source/scripts/build-nested-compositor.sh
+RUN bash /source/scripts/build-nested-compositor.sh /source
+
+FROM base AS anland6
+ARG GPU_DRIVER=kgsl
+COPY --from=nested-build /stage/ /opt/cutefish-nested/
+COPY scripts/ /source/scripts/
+# prepare-graphics verifies pinned third-party maintenance tools before installation.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    xz-utils util-linux mesa-vulkan-drivers vulkan-tools \
+    jq file x11-xserver-utils && \
+    bash /source/scripts/prepare-graphics.sh / && \
+    install -m755 /source/scripts/cutefish-anland /usr/local/bin/cutefish-anland && \
+    install -m755 /source/scripts/cutefish-graphics /usr/local/bin/cutefish-graphics && \
+    dpkg-divert --add --rename --divert /usr/bin/cutefish-compositor.distribution /usr/bin/cutefish-compositor && \
+    install -m755 /opt/cutefish-nested/usr/bin/cutefish-compositor /usr/bin/cutefish-compositor && \
+    cp -a /opt/cutefish-nested/usr/share/licenses/cutefish-compositor-nested /usr/share/droidspaces-build/ && \
+    case "$GPU_DRIVER" in \
+      kgsl) /usr/local/bin/cutefish-graphics install --1 ;; \
+      stock) : ;; \
+      *) echo 'Invalid GPU_DRIVER' >&2; exit 2 ;; \
+    esac && \
+    printf '%s\n' anland6 > /usr/share/droidspaces-build/profile && \
+    printf '%s\n' "$GPU_DRIVER" > /usr/share/droidspaces-build/gpu-driver && \
+    /usr/bin/cutefish-compositor --help | grep -- '--nested-wayland' && \
+    dpkg-query -W -f='${binary:Package}\t${Version}\n' > /usr/share/droidspaces-build/packages.tsv && \
+    /usr/local/sbin/verify-cutefish-rootfs && \
+    apt-get clean && rm -rf /var/lib/apt/lists/* /source /opt/cutefish-nested
+
+FROM base AS headless
+FROM ${ROOTFS_PROFILE} AS rootfs

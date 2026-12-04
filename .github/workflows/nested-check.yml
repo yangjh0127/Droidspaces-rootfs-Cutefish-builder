@@ -1,0 +1,32 @@
+name: Compile and smoke-test nested desktop
+on:
+  push:
+    branches: [anland6-desktop]
+    paths:
+      - Dockerfile
+      - patches/**
+      - tests/nested/**
+      - scripts/build-nested-compositor.sh
+      - .github/workflows/nested-check.yml
+  pull_request:
+    paths:
+      - Dockerfile
+      - patches/**
+      - tests/nested/**
+      - scripts/build-nested-compositor.sh
+permissions:
+  contents: read
+concurrency:
+  group: nested-check-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  nested:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Compile ARM64 compositor and present a frame to Weston
+        run: |
+          docker buildx build --platform linux/arm64 --target nested-build \
+            --output type=cacheonly --progress plain .

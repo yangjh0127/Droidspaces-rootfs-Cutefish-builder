@@ -78,6 +78,24 @@ class BuilderTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse(out.exists())
 
+    def test_unknown_profile_rejected_before_build(self):
+        result = self.run_script('build.sh', '--profile', 'gnome')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Invalid profile', result.stderr)
+
+    def test_anland_archive_enables_host_runtime_mount(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src, out = Path(tmp) / 'root.tar', Path(tmp) / 'root.tar.xz'
+            with tarfile.open(src, 'w'):
+                pass
+            result = self.run_script('scripts/package-rootfs.sh', src, out, 'anland6', 'kgsl')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with tarfile.open(out, 'r:xz') as tar:
+                config = tar.extractfile('container.config').read().decode()
+                self.assertIn('enable_anland=1\n', config)
+                self.assertIn('enable_gpu_mode=1\n', config)
+                self.assertIn('bind_mounts=/data/local/tmp/awl:/run/anland\n', config)
+
     def test_invalid_version_rejected_before_build(self):
         result = self.run_script('build.sh', '--version', '../../escape')
         self.assertNotEqual(result.returncode, 0)

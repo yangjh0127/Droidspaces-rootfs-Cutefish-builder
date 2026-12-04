@@ -15,4 +15,10 @@ passwd -S cutefish | awk '$2 != "L" {exit 1}'
 grep -q 'net_mode=(nat|gateway)' /etc/systemd/system/systemd-networkd.service.d/99-netmode-limit.conf
 grep -q 'enable_hw_access=1' /etc/systemd/system/systemd-udevd.service.d/99-hwaccess-limit.conf
 grep -q '^zh_CN.utf8$' <(locale -a)
-echo 'RootFS package and configuration checks passed.'
+if [[ -f /usr/share/droidspaces-build/profile ]] && [[ $(cat /usr/share/droidspaces-build/profile) == anland6 ]]; then
+    [[ -x /usr/local/bin/cutefish-anland && -x /usr/local/bin/cutefish-graphics ]]
+    [[ -x /usr/bin/cutefish-compositor.distribution ]]
+    cutefish-compositor --help | grep -- '--nested-wayland' >/dev/null
+    dpkg-divert --list /usr/bin/cutefish-compositor | grep 'cutefish-compositor.distribution' >/dev/null
+fi
+echo 'RootFS package and configuration checks passed.' 
