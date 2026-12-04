@@ -37,9 +37,9 @@ bash build.sh --version v0.1.1 --output-dir /path/to/artifacts
 
 ```bash
 passwd cutefish
-# 如需普通用户 sudo（按需设置）
-usermod -aG sudo cutefish
 ```
+
+该用户已加入 `sudo` 组，设置密码后可使用 sudo。
 
 默认生成 `zh_CN.UTF-8` 和 `en_US.UTF-8`，使用中文及 Asia/Shanghai 时区。通过 `/etc/default/locale` 和 `dpkg-reconfigure tzdata` 可修改。
 
@@ -76,7 +76,7 @@ shellcheck build.sh scripts/*.sh scripts/cutefish-headless
 
 `Check scripts` 在 push/PR 运行。镜像构建过程中及导出前会运行 `/usr/local/sbin/verify-cutefish-rootfs`，检查 ARM64、必需软件包、锁定账户、显示管理器屏蔽和 Android 配置。此检查不等于启动 systemd 或真机桌面验证。
 
-截至工程初始提交：离线归档/参数测试已执行；完整镜像构建状态以 Actions 实际结果为准；Android 启动、Headless 运行和可见桌面均尚未真机验证。
+首次 ARM64 镜像构建和打包已通过，产物约 367 MB（ZIP）；详见 [验证记录与下载链接](docs/validation.md)。Android 启动、Headless 运行和可见桌面均尚未真机验证。
 
 ## 来源与许可
 
