@@ -16,7 +16,9 @@ usermod -a -G aid_inet,aid_net_raw,input,video,tty,droidspaces-gpu root || true
 usermod -a -G aid_inet,aid_net_raw,input,video,tty,sudo,droidspaces-gpu cutefish || true
 
 # 将 _apt 的主用户组改为 aid_inet，确保 apt 包管理器在 Android 环境下可以正常联网
-grep -q '^_apt:' /etc/passwd && usermod -g aid_inet _apt || true
+if grep -q '^_apt:' /etc/passwd; then
+    usermod -g aid_inet _apt
+fi
 
 # 确保未来通过 adduser 创建的所有新用户，都会被默认加入这些 Android 硬件与网络组
 if [ -f /etc/adduser.conf ]; then
