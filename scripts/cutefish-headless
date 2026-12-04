@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+uid=$(id -u)
+[[ "$uid" != 0 ]] || { echo 'Run as a regular user (su - cutefish), not root.' >&2; exit 1; }
+# Match the logind-owned runtime directory; never change another user's directory.
+export XDG_RUNTIME_DIR="/run/user/$uid"
+[[ -d "$XDG_RUNTIME_DIR" && -O "$XDG_RUNTIME_DIR" ]] || {
+    echo "Missing user runtime directory: log in through a PAM/systemd session or have root run: install -d -m 700 -o $uid -g $(id -g) $XDG_RUNTIME_DIR" >&2
+    exit 1
+}
+[[ $(stat -c %a "$XDG_RUNTIME_DIR") == 700 ]] || { echo 'Runtime directory must have mode 700' >&2; exit 1; }
+export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=Cutefish
+printf '%s\n' 'Starting experimental headless compositor. No Anland or visible desktop output is configured.' >&2
+exec dbus-run-session -- cutefish-compositor --no-drm "$@"

@@ -1,0 +1,59 @@
+name: Build Cutefish ARM64 RootFS
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Artifact version (letters, digits, dots, underscores and hyphens)'
+        required: true
+        default: 'nightly'
+      publish:
+        description: 'Publish successful build as a GitHub prerelease'
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: cutefish-build-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Regression tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Build and verify ARM64 image, then export RootFS
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: bash build.sh --version "${REQUESTED_VERSION}-${GITHUB_RUN_NUMBER}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cutefish-arm64-rootfs
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+  release:
+    if: ${{ inputs.publish }}
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: cutefish-arm64-rootfs
+          path: dist
+      - name: Verify and publish prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          cd dist
+          sha256sum -c ./*.sha256
+          gh release create "rootfs-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" ./* \
+            --target "$COMMIT" --prerelease \
+            --title "Cutefish ARM64 experimental RootFS #${GITHUB_RUN_NUMBER}" \
+            --notes 'Debian 13 ARM64 + Cutefish Nightly. Image/package checks passed. Android boot and visible desktop output are not device-verified. Anland is not integrated. See README before importing.'

@@ -1,0 +1,18 @@
+name: Check scripts
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Shell syntax and lint
+        run: |
+          find . -name '*.sh' -print0 | xargs -0 -n1 bash -n
+          bash -n scripts/cutefish-headless
+          shellcheck build.sh scripts/*.sh scripts/cutefish-headless
+      - name: Archive and argument regression tests
+        run: python3 -m unittest discover -s tests -v
